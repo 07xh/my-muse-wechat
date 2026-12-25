@@ -20,6 +20,8 @@ jobs:
       - name: Install the one test-only dependency (AES for media tests)
         run: pip install cryptography
       - name: Byte-compile the client, daemon, and tools
-        run: python -m py_compile ilink.py daemon.py tools/push.py tools/qr2png.py
+        run: python -m py_compile ilink.py daemon.py tools/_common.py tools/push.py tools/qr2png.py tools/reminders.py tools/bind_safe.py
+      - name: Check shell script syntax
+        run: bash -n tools/install.sh examples/muse-hook/*.sh
       - name: Run the test suite
         run: python -m unittest discover -s tests -v

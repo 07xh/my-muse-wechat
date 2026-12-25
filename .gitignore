@@ -1,9 +1,31 @@
-# data/ 里是登录凭证和聊天数据，绝对不要提交
+# 登录凭证、白名单、提醒数据库、队列与聊天记录（绝对不要提交）
 data/
+ilink-data/
 session.json
+owner.json
 contacts.json
+unknown_senders.json
+bind_challenge.json
+bind_state.json
 chatlog.md
 media/
+qrcode.*
+*.png
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+push_status.jsonl
+send_ledger.json
+send_audit.jsonl
+ilink-pending.json*
+ilink-processing.json*
+ilink-warm.json
+ilink-daemon-status.json
+alert-state.json
+env.sh
+*.bak-*
+AGENTS.md.new
 *.log
 rescan_notified
 
