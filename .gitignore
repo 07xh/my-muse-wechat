@@ -3,10 +3,14 @@ data/
 ilink-data/
 session.json
 owner.json
+owner.json.bak-*
 contacts.json
 unknown_senders.json
 bind_challenge.json
+bind_pending.json
 bind_state.json
+bind_safe.lock
+reminders.lock
 chatlog.md
 media/
 qrcode.*

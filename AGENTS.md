@@ -46,18 +46,16 @@ python3 "$ILINK_CLIENT" qrcode
 
 ```bash
 python3 tools/bind_safe.py start
+python3 tools/bind_safe.py wait
 ```
 
-- 打印 `BIND_CHALLENGE_CODE:<6位验证码>`（10 分钟有效）后，立即在 Muse 主聊天通知主人：**“请在 10 分钟内向微信机器人发送「绑定 <验证码>」。”**
-- 收到微信消息后校验验证码（一次性消费，不直接授予权限）：
+- `start` 生成独立 `challenge_id` 与 6 位一次性验证码（同时自动撤销任何旧的待确认状态）；立即在 Muse 主聊天通知主人：**“请在 10 分钟内向微信机器人发送「绑定 <验证码>」。”**
+- `wait` 独占驱动锁直接从微信轮询接收验证消息（不将未授权消息交给 Muse），校验通过后一次性消费验证码并暂存到 `bind_pending.json`（含 `context_token`），**此时绝不写入 `owner.json`**。
+- 将输出的脱敏 ID（`BIND_PENDING_CONFIRM: challenge_id=... masked_owner=...`）展示给主人在主聊天确认无误后，再执行正式授权并同步 `context_token`：
   ```bash
-  python3 tools/bind_safe.py verify --sender-id "<发信人ID>" --text "<消息正文>"
+  python3 tools/bind_safe.py confirm --challenge-id "<challenge_id>"
   ```
-- 将输出的脱敏 ID（`BIND_PENDING_CONFIRM: masked_owner=...`）展示给主人在主聊天确认无误后，再执行正式授权：
-  ```bash
-  python3 tools/bind_safe.py confirm
-  ```
-- 已有 `owner.json` 时默认拒绝覆盖；仅在主聊天获主人明确确认后使用 `python3 tools/bind_safe.py start --rebind` 走完 `verify -> confirm` 替换并自动备份旧 `owner.json`。
+- 已有 `owner.json` 时默认拒绝覆盖；仅在主聊天获主人明确确认后使用 `python3 tools/bind_safe.py start --rebind` 走完 `wait -> confirm` 替换并自动备份旧 `owner.json`。如需中止绑定，执行 `python3 tools/bind_safe.py cancel`。
 
 ---
 

@@ -150,29 +150,40 @@ def build_idempotency_key(
 
 def classify_push_result(returncode: int, stdout: str, stderr: str) -> str:
     combined = f"{stdout}\n{stderr}"
+    low = combined.lower()
     if "SEND_ALREADY_SENT" in combined:
         return "skipped_already_sent"
-    if "TOKEN_EXPIRED" in combined or "ret=-2" in combined or "context_token" in combined.lower():
+    if "TOKEN_EXPIRED" in combined or "ret=-2" in combined or "context_token" in low:
         if returncode != 0:
             return "token_expired"
+    if returncode != 0 and any(
+        tok in low
+        for tok in ("timed out", "timeout", "connectionreset", "remotedisconnected", "incompleteread", "broken pipe")
+    ):
+        return "uncertain_outcome"
     if returncode == 0:
         return "sent"
     return "failed"
 
 
 def validate_webhook_response(http_status: int, raw_body: bytes) -> tuple[bool, str]:
-    """校验 HTTP 状态码与常见 Webhook JSON 业务返回码（errcode/code/ok/success/status）。"""
+    """严格校验 HTTP 状态码与 Webhook 响应正文，拒绝 HTML 错误页或非预期错误正文。"""
     if not (200 <= http_status < 300):
         return False, f"http_{http_status}"
     text = raw_body.decode("utf-8", errors="replace").strip()
     if not text:
-        return True, f"http_{http_status}"
+        return True, f"http_{http_status}_empty"
+    low = text.lower()
+    if low.startswith("<!doctype") or "<html" in low or "<body" in low or "<title" in low:
+        return False, "biz_html_error_page"
+    if low in ("ok", "success", "accepted", "queued"):
+        return True, f"http_{http_status}_{low}"
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
-        return True, f"http_{http_status}_non_json"
+        return False, "biz_non_json_unknown"
     if not isinstance(parsed, dict):
-        return True, f"http_{http_status}"
+        return False, "biz_json_not_object"
 
     if "errcode" in parsed and parsed["errcode"] not in (0, "0", None):
         return False, f"biz_errcode_{parsed['errcode']}"

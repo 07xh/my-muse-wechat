@@ -24,7 +24,7 @@
 1. 先克隆仓库并完整阅读 AGENTS.md 与 tools/install.sh；
 2. 运行 bash tools/install.sh 并 source "$HOME/.config/my-muse-wechat/env.sh"，确认输出 INSTALL_CHECK_OK；
 3. 遇到微信扫码时把二维码发给我（若仅返回 QR_URL，用 tools/qr2png.py 转成 PNG）；
-4. 使用 python3 tools/bind_safe.py 完成带一次性验证码与脱敏确认的主人绑定；
+4. 使用两阶段安全绑定：`python3 tools/bind_safe.py start` → `python3 tools/bind_safe.py wait`（独占驱动锁接收验证码消息）→ 主聊天核对脱敏 ID 后执行 `python3 tools/bind_safe.py confirm`；
 5. 通过 install.sh 生成的 run-watch.sh（每 5s）、run-dispatch.sh（每 2m）、run-reminders.sh（每 1m）完成挂载，若支持 systemd 则安装生成的 $ILINK_DATA_DIR/ilink-daemon.service；
 6. 默认使用北京时间 Asia/Shanghai，所有日常提醒写入 tools/reminders.py；
 7. 部署后运行 ilink.py health、ilink.py smoke-test 与 tools/push.py --dry-run 验收，再通知我进行微信收发、2 分钟提醒及关代理实测。如遇限制或失败请如实汇报。

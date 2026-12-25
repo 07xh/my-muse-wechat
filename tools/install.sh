@@ -202,47 +202,90 @@ EOF
 fi
 
 # 6. 运行态自检模式 (--status)
+# 退出码: 0=正常 | 1=存在警告 | 2=未登录或未绑定 | 3=服务停止或心跳过期 | 4=配置或健康检查损坏
 if [ "$STATUS_ONLY" = "1" ]; then
-  STATUS_FAIL=0
+  CODE_BAD=0
+  CODE_STOPPED=0
+  CODE_NOT_READY=0
+  CODE_WARN=0
   say "-- 运行态自检 (--status)"
+
   for d in "$DATA_DIR" "$STATE_DIR" "$CONFIG_DIR"; do
     if [ -d "$d" ]; then
       perm="$(stat -c '%a' "$d" 2>/dev/null || stat -f '%Lp' "$d" 2>/dev/null || echo unknown)"
       if [ "$perm" = "700" ]; then
         ok "目录权限 700: $d"
       else
-        warn "目录权限为 $perm（建议 700）: $d"
+        warn "目录权限为 $perm（建议 700）: $d"; CODE_WARN=1
       fi
     else
-      bad "目录缺失: $d"; STATUS_FAIL=1
+      bad "目录缺失: $d"; CODE_BAD=1
     fi
   done
 
   if [ -f "$ENV_FILE" ]; then
     ok "统一环境配置存在: $ENV_FILE"
   else
-    bad "缺失环境配置: $ENV_FILE"; STATUS_FAIL=1
+    bad "缺失环境配置: $ENV_FILE"; CODE_BAD=1
   fi
 
   if [ -f "$UNIT_BACKUP" ]; then
     if grep -Eq '/path/to/|User=ilink' "$UNIT_BACKUP"; then
-      bad "service 备份仍含占位符: $UNIT_BACKUP"; STATUS_FAIL=1
+      bad "service 备份仍含占位符: $UNIT_BACKUP"; CODE_BAD=1
     else
       ok "service 恢复备份有效: $UNIT_BACKUP"
     fi
   else
-    warn "未找到 service 备份: $UNIT_BACKUP"
+    warn "未找到 service 备份: $UNIT_BACKUP"; CODE_WARN=1
   fi
 
-  [ -f "$DATA_DIR/session.json" ] && ok "登录态存在: session.json" || warn "尚未登录: session.json 缺失"
-  [ -f "$DATA_DIR/owner.json" ] && ok "主人白名单存在: owner.json" || warn "尚未绑定主人: owner.json 缺失"
+  if [ ! -f "$DATA_DIR/session.json" ]; then
+    bad "尚未登录: $DATA_DIR/session.json 缺失"; CODE_NOT_READY=1
+  else
+    ok "登录态存在: session.json"
+  fi
+  if [ ! -f "$DATA_DIR/owner.json" ]; then
+    bad "尚未绑定主人: $DATA_DIR/owner.json 缺失"; CODE_NOT_READY=1
+  else
+    ok "主人白名单存在: owner.json"
+  fi
 
+  # 检查 daemon 服务或 Hook 心跳真实年龄（超过 120s 视为过期）
+  HEARTBEAT_FRESH=0
+  NOW_EPOCH="$(date +%s)"
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ilink-daemon 2>/dev/null; then
     ok "systemd 服务 ilink-daemon 正在运行"
-  elif [ -f "$STATE_DIR/ilink-heartbeat" ]; then
-    ok "检测到 Hook 心跳文件: $STATE_DIR/ilink-heartbeat"
-  else
-    warn "未检测到活跃的 ilink-daemon 服务或 Hook 心跳"
+    HEARTBEAT_FRESH=1
+  fi
+  for hb in "$STATE_DIR/ilink-daemon-heartbeat" "$STATE_DIR/ilink-heartbeat"; do
+    if [ -f "$hb" ]; then
+      mtime="$(stat -c '%Y' "$hb" 2>/dev/null || stat -f '%m' "$hb" 2>/dev/null || echo 0)"
+      age=$((NOW_EPOCH - mtime))
+      if [ "$age" -le 120 ]; then
+        ok "心跳新鲜 (${age}s): $hb"
+        HEARTBEAT_FRESH=1
+      else
+        warn "心跳过期 (${age}s > 120s): $hb"
+      fi
+    fi
+  done
+  if [ "$HEARTBEAT_FRESH" = "0" ]; then
+    bad "未检测到运行中的 ilink-daemon 或新鲜心跳 (<=120s)"; CODE_STOPPED=1
+  fi
+
+  # 检查定时任务挂载（非强制，仅提示）
+  if command -v crontab >/dev/null 2>&1; then
+    if crontab -l 2>/dev/null | grep -q 'run-reminders.sh'; then
+      ok "crontab 已挂载 run-reminders.sh"
+    else
+      warn "crontab 未检测到 run-reminders.sh"; CODE_WARN=1
+    fi
+  fi
+
+  # 检查最近提醒调度记录
+  if [ -f "$DATA_DIR/reminders.db" ]; then
+    last_run="$("$PYTHON_BIN" -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute("SELECT executed_at,status FROM reminder_runs ORDER BY id DESC LIMIT 1").fetchone(); print(f"{r[0]} ({r[1]})" if r else "none")' "$DATA_DIR/reminders.db" 2>/dev/null || echo "unreadable")"
+    ok "提醒数据库可读，最近调度: $last_run"
   fi
 
   set +e
@@ -250,13 +293,28 @@ if [ "$STATUS_ONLY" = "1" ]; then
     "$PYTHON_BIN" "$ROOT_DIR/ilink.py" health --offline
   HC=$?
   set -e
-  if [ $HC -eq 0 ]; then
+  if [ "$HC" -eq 0 ]; then
     ok "ilink.py health --offline 通过"
+  elif [ "$HC" -eq 1 ]; then
+    warn "ilink.py health --offline 返回警告 (exit=1)"; CODE_WARN=1
   else
-    warn "ilink.py health --offline 返回 $HC"
+    bad "ilink.py health --offline 返回 BAD (exit=$HC)"; CODE_BAD=1
   fi
 
-  if [ "$STATUS_FAIL" -ne 0 ]; then
+  if [ "$CODE_NOT_READY" -ne 0 ]; then
+    say "INSTALL_STATUS_NOT_READY"
+    exit 2
+  fi
+  if [ "$CODE_BAD" -ne 0 ]; then
+    say "INSTALL_STATUS_BAD"
+    exit 4
+  fi
+  if [ "$CODE_STOPPED" -ne 0 ]; then
+    say "INSTALL_STATUS_STOPPED"
+    exit 3
+  fi
+  if [ "$CODE_WARN" -ne 0 ]; then
+    say "INSTALL_STATUS_WARN"
     exit 1
   fi
   say "INSTALL_STATUS_OK"
@@ -287,7 +345,8 @@ else
   say "  [已完成] 登录态存在: $DATA_DIR/session.json"
 fi
 if [ ! -f "$DATA_DIR/owner.json" ]; then
-  say "  3) python3 \"$ROOT_DIR/tools/bind_safe.py\"   # 一次性验证码 + 脱敏身份确认"
+  say "  3) python3 \"$ROOT_DIR/tools/bind_safe.py\" start && python3 \"$ROOT_DIR/tools/bind_safe.py\" wait"
+  say "     （主聊天核对脱敏 ID 后再执行 python3 \"$ROOT_DIR/tools/bind_safe.py\" confirm）"
 else
   say "  [已完成] 主人白名单存在: $DATA_DIR/owner.json"
 fi
