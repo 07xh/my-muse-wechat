@@ -1,0 +1,3 @@
+# Managed fork marker for my-muse-wechat.
+# Prevents blind `ilink.py update-to` from overwriting custom tools/contracts.
+# Set ILINK_ALLOW_UPSTREAM_UPDATE=1 only after reviewing upstream changes.

@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """reminders.py — 独立、精确到分钟的 SQLite 定时提醒持久化数据库与调度器。
 
-不依赖 AI 推理即可按分钟级 cron 准时触发提醒：
-  * * * * * bash "$HOME/.config/my-muse-wechat/run-reminders.sh"
-
-支持能力：
-- SQLite 持久化 ($ILINK_DATA_DIR/reminders.db，权限 0600)
-- 单次 (once)、每日 (daily)、每周指定星期 (weekly)、固定间隔 (interval)
-- 延后 (snooze)、完成 (done)、取消 (cancel)、列表查询 (list)、发送记录 (history)
-- 重要级别 (normal / high / critical) 与免打扰时段 (quiet hours)
-- 过期策略 (skip / deliver) 与确定性幂等键 (task_id + scheduled_at)，彻底杜绝同日相同内容误去重
-- 重要提醒在微信发送失败时自动走备用 Webhook 降级通道
+核心特性：
+- SQLite 持久化 ($ILINK_DATA_DIR/reminders.db，权限 0600) + 到期查询复合索引
+- 调度进程锁 + SQLite BEGIN IMMEDIATE 原子租约认领 + 超时崩溃恢复 + 并发去重
+- --dry-run 只读零写入（不建库、不写表、不写账本）
+- 分类失败处理 + 指数退避重试 (2^n 分钟) + 重试上限 + 失败返回非零退出码
+- 免打扰时段自动顺延至 quiet_end（不与过期跳过策略冲突），critical 紧急提醒可穿透
+- 逐任务异常隔离：单个坏任务绝不拖垮同批次其他提醒
+- 历史记录与过期数据清理 (prune)
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import sqlite3
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -51,13 +52,20 @@ CREATE TABLE IF NOT EXISTS reminders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
     message TEXT NOT NULL,
-    schedule_type TEXT NOT NULL,      -- once | daily | weekly | interval
-    schedule_spec TEXT NOT NULL,      -- ISO / HH:MM / mon,wed@HH:MM / minutes
-    priority TEXT NOT NULL DEFAULT 'normal',  -- normal | high | critical
-    overdue_policy TEXT NOT NULL DEFAULT 'skip', -- skip | deliver
+    schedule_type TEXT NOT NULL,
+    schedule_spec TEXT NOT NULL,
+    priority TEXT NOT NULL DEFAULT 'normal',
+    overdue_policy TEXT NOT NULL DEFAULT 'skip',
     max_overdue_mins INTEGER NOT NULL DEFAULT 60,
-    next_run_at TEXT,                 -- ISO +08:00
-    status TEXT NOT NULL DEFAULT 'active',    -- active | done | cancelled
+    next_run_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    claimed_by TEXT,
+    claimed_at TEXT,
+    lease_until TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    last_error TEXT,
+    deferred_from TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -67,26 +75,110 @@ CREATE TABLE IF NOT EXISTS reminder_runs (
     reminder_id INTEGER NOT NULL,
     scheduled_at TEXT NOT NULL,
     executed_at TEXT NOT NULL,
-    status TEXT NOT NULL,             -- sent | skipped_already_sent | token_expired | failed | fallback_sent | expired_skipped | quiet_deferred
+    status TEXT NOT NULL,
     idem_key TEXT,
     detail TEXT,
     FOREIGN KEY (reminder_id) REFERENCES reminders(id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_reminders_due
+    ON reminders(status, next_run_at, lease_until);
+CREATE INDEX IF NOT EXISTS idx_reminder_runs_rid_exec
+    ON reminder_runs(reminder_id, executed_at);
 """
+
+MIGRATION_COLUMNS = {
+    "claimed_by": "TEXT",
+    "claimed_at": "TEXT",
+    "lease_until": "TEXT",
+    "retry_count": "INTEGER NOT NULL DEFAULT 0",
+    "max_retries": "INTEGER NOT NULL DEFAULT 3",
+    "last_error": "TEXT",
+    "deferred_from": "TEXT",
+}
+
+FAILURE_STATUSES = frozenset({"failed", "failed_permanent", "token_expired", "config_error", "error"})
 
 
 def db_path(data_dir: Path) -> Path:
     return data_dir / "reminders.db"
 
 
-def connect_db(data_dir: Path) -> sqlite3.Connection:
-    ensure_private_dir(data_dir)
+def _ensure_migrations(conn: sqlite3.Connection) -> None:
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(reminders)").fetchall()}
+    for col, ddl in MIGRATION_COLUMNS.items():
+        if col not in existing:
+            conn.execute(f"ALTER TABLE reminders ADD COLUMN {col} {ddl}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, next_run_at, lease_until)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reminder_runs_rid_exec ON reminder_runs(reminder_id, executed_at)"
+    )
+
+
+def connect_db(data_dir: Path, *, readonly: bool = False) -> sqlite3.Connection:
     path = db_path(data_dir)
-    conn = sqlite3.connect(str(path))
+    if readonly:
+        uri = f"file:{path.as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    ensure_private_dir(data_dir)
+    conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.executescript(SCHEMA)
+    _ensure_migrations(conn)
+    conn.commit()
     chmod_safe(path, 0o600)
     return conn
+
+
+@contextlib.contextmanager
+def _process_lock(data_dir: Path, enabled: bool):
+    if not enabled:
+        yield True
+        return
+    ensure_private_dir(data_dir)
+    lock_path = data_dir / "reminders.lock"
+    fh = open(lock_path, "a+", encoding="utf-8")
+    chmod_safe(lock_path, 0o600)
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
 
 
 def parse_shanghai_dt(raw: str) -> dt.datetime:
@@ -136,9 +228,7 @@ def compute_next_run(
 
     if schedule_type == "once":
         target = parse_shanghai_dt(schedule_spec)
-        if inclusive:
-            return target if target >= ref else target
-        return None
+        return target if inclusive else None
 
     if schedule_type == "daily":
         h, m = parse_hhmm(schedule_spec)
@@ -180,6 +270,15 @@ def in_quiet_hours(now: dt.datetime, quiet_start: str | None, quiet_end: str | N
     return cur >= start or cur < end
 
 
+def next_quiet_end(now: dt.datetime, quiet_end: str) -> dt.datetime:
+    eh, em = parse_hhmm(quiet_end)
+    ref = now.astimezone(TZ_SHANGHAI).replace(second=0, microsecond=0)
+    cand = ref.replace(hour=eh, minute=em)
+    if cand <= ref:
+        cand += dt.timedelta(days=1)
+    return cand
+
+
 def add_reminder(
     conn: sqlite3.Connection,
     *,
@@ -190,6 +289,7 @@ def add_reminder(
     priority: str = "normal",
     overdue_policy: str = "skip",
     max_overdue_mins: int = 60,
+    max_retries: int = 3,
     now: dt.datetime | None = None,
 ) -> int:
     current = (now or now_shanghai()).astimezone(TZ_SHANGHAI).replace(second=0, microsecond=0)
@@ -201,8 +301,8 @@ def add_reminder(
         """
         INSERT INTO reminders
             (title, message, schedule_type, schedule_spec, priority,
-             overdue_policy, max_overdue_mins, next_run_at, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+             overdue_policy, max_overdue_mins, max_retries, next_run_at, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
         """,
         (
             title.strip(),
@@ -212,6 +312,7 @@ def add_reminder(
             priority,
             overdue_policy,
             max_overdue_mins,
+            max_retries,
             next_dt.isoformat(timespec="seconds"),
             ts,
             ts,
@@ -243,7 +344,12 @@ def snooze_reminder(
     current = (now or now_shanghai()).astimezone(TZ_SHANGHAI).replace(second=0, microsecond=0)
     new_time = (current + dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
     cur = conn.execute(
-        "UPDATE reminders SET next_run_at = ?, status = 'active', updated_at = ? WHERE id = ?",
+        """
+        UPDATE reminders
+        SET next_run_at = ?, status = 'active', claimed_by = NULL, claimed_at = NULL,
+            lease_until = NULL, retry_count = 0, updated_at = ?
+        WHERE id = ?
+        """,
         (new_time, current.isoformat(timespec="seconds"), reminder_id),
     )
     conn.commit()
@@ -261,12 +367,79 @@ def set_status(
 ) -> None:
     current = (now or now_shanghai()).astimezone(TZ_SHANGHAI)
     cur = conn.execute(
-        "UPDATE reminders SET status = ?, updated_at = ? WHERE id = ?",
+        """
+        UPDATE reminders
+        SET status = ?, claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?
+        WHERE id = ?
+        """,
         (new_status, current.isoformat(timespec="seconds"), reminder_id),
     )
     conn.commit()
     if cur.rowcount == 0:
         raise ValueError(f"未找到提醒 #{reminder_id}")
+
+
+def prune_history(
+    conn: sqlite3.Connection,
+    *,
+    max_days: int = 30,
+    max_rows: int = 1000,
+    now: dt.datetime | None = None,
+) -> dict[str, int]:
+    """清理过旧的 reminder_runs 执行日志和已终结旧提醒。"""
+    current = (now or now_shanghai()).astimezone(TZ_SHANGHAI)
+    cutoff = (current - dt.timedelta(days=max_days)).isoformat(timespec="seconds")
+
+    cur1 = conn.execute("DELETE FROM reminder_runs WHERE executed_at < ?", (cutoff,))
+    runs_deleted = cur1.rowcount
+
+    if max_rows > 0:
+        cur2 = conn.execute(
+            """
+            DELETE FROM reminder_runs
+            WHERE id NOT IN (SELECT id FROM reminder_runs ORDER BY id DESC LIMIT ?)
+            """,
+            (max_rows,),
+        )
+        runs_deleted += cur2.rowcount
+
+    cur3 = conn.execute(
+        "DELETE FROM reminders WHERE status IN ('done', 'cancelled', 'failed') AND updated_at < ?",
+        (cutoff,),
+    )
+    reminders_deleted = cur3.rowcount
+    conn.commit()
+    return {"runs_deleted": runs_deleted, "reminders_deleted": reminders_deleted}
+
+
+def _atomic_claim(
+    conn: sqlite3.Connection,
+    reminder_id: int,
+    *,
+    worker_id: str,
+    now_iso: str,
+    lease_until_iso: str,
+) -> bool:
+    """使用 BEGIN IMMEDIATE 原子认领任务租约，并发下最多一个 worker 胜出。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            """
+            UPDATE reminders
+            SET claimed_by = ?, claimed_at = ?, lease_until = ?
+            WHERE id = ?
+              AND status = 'active'
+              AND next_run_at IS NOT NULL
+              AND next_run_at <= ?
+              AND (lease_until IS NULL OR lease_until <= ?)
+            """,
+            (worker_id, now_iso, lease_until_iso, reminder_id, now_iso, now_iso),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def run_due_reminders(
@@ -279,121 +452,270 @@ def run_due_reminders(
     ilink_path: str | None = None,
     fallback_webhook: str = "",
     dry_run: bool = False,
+    lease_seconds: int = 120,
+    use_process_lock: bool = True,
 ) -> list[dict[str, Any]]:
     current = (now or now_shanghai()).astimezone(TZ_SHANGHAI).replace(second=0, microsecond=0)
     now_iso = current.isoformat(timespec="seconds")
-    rows = conn.execute(
-        "SELECT * FROM reminders WHERE status = 'active' AND next_run_at IS NOT NULL ORDER BY next_run_at ASC"
-    ).fetchall()
+    lease_until_iso = (current + dt.timedelta(seconds=lease_seconds)).isoformat(timespec="seconds")
+    worker_id = f"w-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
-    results: list[dict[str, Any]] = []
-    for row in rows:
-        due_dt = parse_shanghai_dt(row["next_run_at"])
-        if due_dt > current:
-            continue
+    with _process_lock(data_dir, enabled=(use_process_lock and not dry_run)) as locked:
+        if not locked:
+            return []
 
-        rid = int(row["id"])
-        overdue_mins = int((current - due_dt).total_seconds() // 60)
+        # 优化后的 SQL 索引查询：只拉取到期且租约空闲/过期的活跃任务
+        candidates = conn.execute(
+            """
+            SELECT * FROM reminders
+            WHERE status = 'active'
+              AND next_run_at IS NOT NULL
+              AND next_run_at <= ?
+              AND (lease_until IS NULL OR lease_until <= ?)
+            ORDER BY next_run_at ASC, id ASC
+            """,
+            (now_iso, now_iso),
+        ).fetchall()
 
-        # 1. 过期处理
-        if row["overdue_policy"] == "skip" and overdue_mins > int(row["max_overdue_mins"]):
-            next_dt = compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
-            new_status = "active" if next_dt else "done"
-            conn.execute(
-                "UPDATE reminders SET next_run_at = ?, status = ?, updated_at = ? WHERE id = ?",
-                (next_dt.isoformat(timespec="seconds") if next_dt else None, new_status, now_iso, rid),
-            )
-            conn.execute(
-                "INSERT INTO reminder_runs (reminder_id, scheduled_at, executed_at, status, detail) VALUES (?, ?, ?, ?, ?)",
-                (rid, row["next_run_at"], now_iso, "expired_skipped", f"overdue={overdue_mins}m"),
-            )
-            conn.commit()
-            results.append({"id": rid, "status": "expired_skipped", "overdue_mins": overdue_mins})
-            continue
+        results: list[dict[str, Any]] = []
+        for row in candidates:
+            rid = int(row["id"])
+            title = row["title"]
+            scheduled_at = row["next_run_at"]
 
-        # 2. 免打扰检查（critical 优先放行）
-        if row["priority"] != "critical" and in_quiet_hours(current, quiet_start, quiet_end):
-            results.append({"id": rid, "status": "quiet_deferred"})
-            continue
+            # 非 dry-run 先做原子租约认领，并发冲突时直接跳过
+            if not dry_run:
+                if not _atomic_claim(
+                    conn,
+                    rid,
+                    worker_id=worker_id,
+                    now_iso=now_iso,
+                    lease_until_iso=lease_until_iso,
+                ):
+                    continue
 
-        # 3. 构造独立幂等键并通过 tools/push.py 发送
-        task_id = f"rem-{rid}"
-        scheduled_at = row["next_run_at"]
-        push_argv = [
-            "--data-dir", str(data_dir),
-            "--title", row["title"],
-            "--item", row["message"],
-            "--task-id", task_id,
-            "--scheduled-at", scheduled_at,
-            "--msg-type", f"reminder-{row['priority']}",
-            "--json",
-        ]
-        if ilink_path:
-            push_argv.extend(["--ilink", ilink_path])
-        if fallback_webhook and row["priority"] in ("high", "critical"):
-            push_argv.extend(["--fallback-webhook", fallback_webhook])
-        if dry_run:
-            push_argv.append("--dry-run")
-
-        # 捕获 push.main 输出
-        import contextlib
-        import io
-
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            rc = push_tool.main(push_argv)
-
-        raw_out = out_buf.getvalue().strip()
-        raw_err = err_buf.getvalue().strip()
-        parsed: dict[str, Any] = {}
-        if raw_out:
             try:
-                parsed = json.loads(raw_out)
-            except json.JSONDecodeError:
-                parsed = {"detail": raw_out}
+                due_dt = parse_shanghai_dt(scheduled_at)
+                overdue_mins = int((current - due_dt).total_seconds() // 60)
 
-        run_status = parsed.get("status") or ("sent" if rc == 0 else "failed")
-        idem_key = parsed.get("key")
-        detail = parsed.get("detail") or raw_err
+                # 1. 免打扰检查（优先于过期判定，critical 可穿透）
+                if row["priority"] != "critical" and in_quiet_hours(current, quiet_start, quiet_end):
+                    defer_to = next_quiet_end(current, quiet_end).isoformat(timespec="seconds")
+                    if not dry_run:
+                        conn.execute(
+                            """
+                            UPDATE reminders
+                            SET next_run_at = ?, deferred_from = COALESCE(deferred_from, ?),
+                                claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (defer_to, scheduled_at, now_iso, rid),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO reminder_runs (reminder_id, scheduled_at, executed_at, status, detail)
+                            VALUES (?, ?, ?, 'quiet_deferred', ?)
+                            """,
+                            (rid, scheduled_at, now_iso, f"deferred_to={defer_to}"),
+                        )
+                        conn.commit()
+                    results.append(
+                        {"id": rid, "title": title, "status": "quiet_deferred", "deferred_to": defer_to}
+                    )
+                    continue
 
-        if not dry_run:
-            # 仅在发送成功、已去重或备用通道成功时推进下一次触发时间；
-            # token_expired 或临时失败时不静默推进单次任务，保留记录供告警/排查。
-            if run_status in ("sent", "skipped_already_sent", "fallback_sent"):
-                next_dt = compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
-                new_status = "active" if next_dt else "done"
-                conn.execute(
-                    "UPDATE reminders SET next_run_at = ?, status = ?, updated_at = ? WHERE id = ?",
-                    (next_dt.isoformat(timespec="seconds") if next_dt else None, new_status, now_iso, rid),
+                # 2. 过期跳过策略（dry-run 绝不写库）
+                if row["overdue_policy"] == "skip" and overdue_mins > int(row["max_overdue_mins"]):
+                    next_dt = compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
+                    if not dry_run:
+                        new_status = "active" if next_dt else "done"
+                        conn.execute(
+                            """
+                            UPDATE reminders
+                            SET next_run_at = ?, status = ?, deferred_from = NULL,
+                                claimed_by = NULL, claimed_at = NULL, lease_until = NULL,
+                                retry_count = 0, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (next_dt.isoformat(timespec="seconds") if next_dt else None, new_status, now_iso, rid),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO reminder_runs (reminder_id, scheduled_at, executed_at, status, detail)
+                            VALUES (?, ?, ?, 'expired_skipped', ?)
+                            """,
+                            (rid, scheduled_at, now_iso, f"overdue={overdue_mins}m"),
+                        )
+                        conn.commit()
+                    results.append(
+                        {"id": rid, "title": title, "status": "expired_skipped", "overdue_mins": overdue_mins}
+                    )
+                    continue
+
+                # 3. 组装 push.py 调用参数（normal 优先级显式禁止 fallback webhook）
+                logical_slot = row["deferred_from"] or scheduled_at
+                task_id = f"rem-{rid}"
+                push_argv = [
+                    "--data-dir", str(data_dir),
+                    "--title", title,
+                    "--item", row["message"],
+                    "--task-id", task_id,
+                    "--scheduled-at", logical_slot,
+                    "--msg-type", f"reminder-{row['priority']}",
+                    "--json",
+                ]
+                if ilink_path:
+                    push_argv.extend(["--ilink", ilink_path])
+                if row["priority"] in ("high", "critical") and fallback_webhook:
+                    push_argv.extend(["--fallback-webhook", fallback_webhook])
+                else:
+                    push_argv.append("--no-fallback")
+                if dry_run:
+                    push_argv.append("--dry-run")
+
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = push_tool.main(push_argv)
+
+                raw_out = out_buf.getvalue().strip()
+                raw_err = err_buf.getvalue().strip()
+                parsed: dict[str, Any] = {}
+                if raw_out:
+                    try:
+                        parsed = json.loads(raw_out)
+                    except json.JSONDecodeError:
+                        parsed = {"detail": raw_out}
+
+                if rc == 2:
+                    run_status = "config_error"
+                else:
+                    run_status = parsed.get("status") or ("sent" if rc == 0 else "failed")
+                idem_key = parsed.get("key")
+                detail = parsed.get("detail") or raw_err
+
+                if not dry_run:
+                    if run_status in ("sent", "skipped_already_sent", "fallback_sent"):
+                        next_dt = compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
+                        new_status = "active" if next_dt else "done"
+                        conn.execute(
+                            """
+                            UPDATE reminders
+                            SET next_run_at = ?, status = ?, deferred_from = NULL,
+                                claimed_by = NULL, claimed_at = NULL, lease_until = NULL,
+                                retry_count = 0, last_error = NULL, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (next_dt.isoformat(timespec="seconds") if next_dt else None, new_status, now_iso, rid),
+                        )
+                    elif run_status in ("token_expired", "config_error"):
+                        next_dt = (
+                            compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
+                            if row["schedule_type"] != "once"
+                            else None
+                        )
+                        new_status = "active" if next_dt else "failed"
+                        conn.execute(
+                            """
+                            UPDATE reminders
+                            SET next_run_at = ?, status = ?, claimed_by = NULL, claimed_at = NULL,
+                                lease_until = NULL, last_error = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                next_dt.isoformat(timespec="seconds") if next_dt else None,
+                                new_status,
+                                (detail or run_status)[:300],
+                                now_iso,
+                                rid,
+                            ),
+                        )
+                    else:
+                        # 临时失败：指数退避重试，超过 max_retries 终止
+                        retries = int(row["retry_count"] or 0) + 1
+                        max_retries = int(row["max_retries"] or 3)
+                        if retries < max_retries:
+                            backoff_mins = 2 ** retries  # 2m, 4m, 8m...
+                            retry_at = (current + dt.timedelta(minutes=backoff_mins)).isoformat(timespec="seconds")
+                            conn.execute(
+                                """
+                                UPDATE reminders
+                                SET next_run_at = ?, retry_count = ?, last_error = ?,
+                                    claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (retry_at, retries, (detail or "failed")[:300], now_iso, rid),
+                            )
+                        else:
+                            run_status = "failed_permanent"
+                            next_dt = (
+                                compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
+                                if row["schedule_type"] != "once"
+                                else None
+                            )
+                            new_status = "active" if next_dt else "failed"
+                            conn.execute(
+                                """
+                                UPDATE reminders
+                                SET next_run_at = ?, status = ?, retry_count = 0, last_error = ?,
+                                    claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    next_dt.isoformat(timespec="seconds") if next_dt else None,
+                                    new_status,
+                                    (detail or "max_retries_exceeded")[:300],
+                                    now_iso,
+                                    rid,
+                                ),
+                            )
+
+                    conn.execute(
+                        """
+                        INSERT INTO reminder_runs (reminder_id, scheduled_at, executed_at, status, idem_key, detail)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (rid, scheduled_at, now_iso, run_status, idem_key, (detail or "")[:300]),
+                    )
+                    conn.commit()
+
+                results.append(
+                    {
+                        "id": rid,
+                        "title": title,
+                        "scheduled_at": scheduled_at,
+                        "status": run_status,
+                        "key": idem_key,
+                        "returncode": rc,
+                    }
                 )
-            elif run_status == "token_expired" and row["schedule_type"] != "once":
-                # 周期任务在 token 过期时避免每分钟死循环刷接口：推到下一轮并记录 token_expired
-                next_dt = compute_next_run(row["schedule_type"], row["schedule_spec"], current, inclusive=False)
-                conn.execute(
-                    "UPDATE reminders SET next_run_at = ?, updated_at = ? WHERE id = ?",
-                    (next_dt.isoformat(timespec="seconds") if next_dt else None, now_iso, rid),
+            except Exception as exc:
+                # 逐任务异常隔离：记录错误、释放租约、继续执行后续提醒
+                err_text = f"{type(exc).__name__}: {exc}"
+                if not dry_run:
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE reminders
+                            SET claimed_by = NULL, claimed_at = NULL, lease_until = NULL,
+                                last_error = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (err_text[:300], now_iso, rid),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO reminder_runs (reminder_id, scheduled_at, executed_at, status, detail)
+                            VALUES (?, ?, ?, 'error', ?)
+                            """,
+                            (rid, scheduled_at, now_iso, err_text[:300]),
+                        )
+                        conn.commit()
+                    except Exception:
+                        pass
+                results.append(
+                    {"id": rid, "title": title, "scheduled_at": scheduled_at, "status": "error", "detail": err_text}
                 )
-
-            conn.execute(
-                """
-                INSERT INTO reminder_runs (reminder_id, scheduled_at, executed_at, status, idem_key, detail)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (rid, scheduled_at, now_iso, run_status, idem_key, (detail or "")[:300]),
-            )
-            conn.commit()
-
-        results.append(
-            {
-                "id": rid,
-                "title": row["title"],
-                "scheduled_at": scheduled_at,
-                "status": run_status,
-                "key": idem_key,
-                "returncode": rc,
-            }
-        )
-    return results
+        return results
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -405,13 +727,14 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("--title", required=True, help="提醒标题")
     p_add.add_argument("--message", required=True, help="提醒正文")
     p_add.add_argument("--type", dest="schedule_type", choices=["once", "daily", "weekly", "interval"], required=True)
-    p_add.add_argument("--spec", required=True, help="once: YYYY-MM-DD HH:MM | daily: HH:MM | weekly: mon,wed@HH:MM | interval: 分钟数")
+    p_add.add_argument("--spec", required=True, help="once/daily/weekly/interval 规则")
     p_add.add_argument("--priority", choices=["normal", "high", "critical"], default="normal")
     p_add.add_argument("--overdue-policy", choices=["skip", "deliver"], default="skip")
     p_add.add_argument("--max-overdue-mins", type=int, default=60)
+    p_add.add_argument("--max-retries", type=int, default=3)
 
     p_list = sub.add_parser("list", help="查看提醒列表")
-    p_list.add_argument("--all", action="store_true", help="包含已完成/已取消")
+    p_list.add_argument("--all", action="store_true", help="包含已完成/已取消/失败")
     p_list.add_argument("--json", action="store_true", help="输出 JSON")
 
     p_snooze = sub.add_parser("snooze", help="延后提醒")
@@ -429,14 +752,26 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--quiet-end", default=os.environ.get("REMINDER_QUIET_END", ""))
     p_run.add_argument("--ilink", help="覆盖 ilink.py 路径")
     p_run.add_argument("--fallback-webhook", default=os.environ.get("PUSH_FALLBACK_WEBHOOK", ""))
-    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--now", help="覆盖当前时间（ISO 格式，便于测试与补跑）")
+    p_run.add_argument("--dry-run", action="store_true", help="只读预演，零写入")
 
     p_hist = sub.add_parser("history", help="查看最近执行历史")
     p_hist.add_argument("--limit", type=int, default=20)
 
+    p_prune = sub.add_parser("prune", help="清理过旧执行记录与终结任务")
+    p_prune.add_argument("--days", type=int, default=30)
+    p_prune.add_argument("--max-rows", type=int, default=1000)
+
     args = parser.parse_args(argv)
     data_dir = get_data_dir(args.data_dir)
-    conn = connect_db(data_dir)
+
+    # 预演且数据库尚未创建时：零写入直接返回
+    if args.cmd == "run-due" and args.dry_run and not db_path(data_dir).is_file():
+        print("[]")
+        return 0
+
+    readonly = args.cmd == "run-due" and args.dry_run
+    conn = connect_db(data_dir, readonly=readonly)
 
     try:
         if args.cmd == "add":
@@ -449,6 +784,7 @@ def main(argv: list[str] | None = None) -> int:
                 priority=args.priority,
                 overdue_policy=args.overdue_policy,
                 max_overdue_mins=args.max_overdue_mins,
+                max_retries=args.max_retries,
             )
             row = dict(conn.execute("SELECT * FROM reminders WHERE id = ?", (rid,)).fetchone())
             print(json.dumps(row, ensure_ascii=False))
@@ -484,9 +820,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "run-due":
+            override_now = parse_shanghai_dt(args.now) if args.now else None
             res = run_due_reminders(
                 conn,
                 data_dir,
+                now=override_now,
                 quiet_start=args.quiet_start or None,
                 quiet_end=args.quiet_end or None,
                 ilink_path=args.ilink,
@@ -494,7 +832,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
             print(json.dumps(res, ensure_ascii=False))
-            return 0
+            has_failure = any(r.get("status") in FAILURE_STATUSES for r in res)
+            return 1 if has_failure else 0
 
         if args.cmd == "history":
             rows = [
@@ -504,6 +843,11 @@ def main(argv: list[str] | None = None) -> int:
                 ).fetchall()
             ]
             print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "prune":
+            res = prune_history(conn, max_days=args.days, max_rows=args.max_rows)
+            print(json.dumps(res, ensure_ascii=False))
             return 0
     finally:
         conn.close()

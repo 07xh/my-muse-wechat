@@ -5,6 +5,7 @@
 #   bash tools/install.sh              自检 + 目录权限收紧 (700) + 生成 env.sh 与实际 service 备份 + preflight
 #   bash tools/install.sh --check      仅检查，不安装依赖、不写配置
 #   bash tools/install.sh --no-deps    生成配置与目录，跳过 pip 安装
+#   bash tools/install.sh --status     安装后运行状态自检（权限、service 备份、凭据、心跳/进程、离线健康检查）
 set -euo pipefail
 umask 077
 
@@ -14,13 +15,15 @@ DATA_DIR="${ILINK_DATA_DIR:-$HOME/ilink-data}"
 STATE_DIR="${ILINK_HOOK_STATE_DIR:-$HOME/hooks/state}"
 CONFIG_DIR="${MY_MUSE_CONFIG_DIR:-$HOME/.config/my-muse-wechat}"
 CHECK_ONLY=0
+STATUS_ONLY=0
 INSTALL_DEPS=1
 
 for arg in "$@"; do
   case "$arg" in
     --check)   CHECK_ONLY=1; INSTALL_DEPS=0 ;;
+    --status)  STATUS_ONLY=1; CHECK_ONLY=1; INSTALL_DEPS=0 ;;
     --no-deps) INSTALL_DEPS=0 ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "未知参数: $arg（使用 --help 查看用法）" >&2; exit 2 ;;
   esac
 done
@@ -198,7 +201,69 @@ EOF
   ok "已生成无占位符 systemd 恢复备份: $UNIT_BACKUP (User=$RUN_USER)"
 fi
 
-# 6. 运行上游协议预检
+# 6. 运行态自检模式 (--status)
+if [ "$STATUS_ONLY" = "1" ]; then
+  STATUS_FAIL=0
+  say "-- 运行态自检 (--status)"
+  for d in "$DATA_DIR" "$STATE_DIR" "$CONFIG_DIR"; do
+    if [ -d "$d" ]; then
+      perm="$(stat -c '%a' "$d" 2>/dev/null || stat -f '%Lp' "$d" 2>/dev/null || echo unknown)"
+      if [ "$perm" = "700" ]; then
+        ok "目录权限 700: $d"
+      else
+        warn "目录权限为 $perm（建议 700）: $d"
+      fi
+    else
+      bad "目录缺失: $d"; STATUS_FAIL=1
+    fi
+  done
+
+  if [ -f "$ENV_FILE" ]; then
+    ok "统一环境配置存在: $ENV_FILE"
+  else
+    bad "缺失环境配置: $ENV_FILE"; STATUS_FAIL=1
+  fi
+
+  if [ -f "$UNIT_BACKUP" ]; then
+    if grep -Eq '/path/to/|User=ilink' "$UNIT_BACKUP"; then
+      bad "service 备份仍含占位符: $UNIT_BACKUP"; STATUS_FAIL=1
+    else
+      ok "service 恢复备份有效: $UNIT_BACKUP"
+    fi
+  else
+    warn "未找到 service 备份: $UNIT_BACKUP"
+  fi
+
+  [ -f "$DATA_DIR/session.json" ] && ok "登录态存在: session.json" || warn "尚未登录: session.json 缺失"
+  [ -f "$DATA_DIR/owner.json" ] && ok "主人白名单存在: owner.json" || warn "尚未绑定主人: owner.json 缺失"
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ilink-daemon 2>/dev/null; then
+    ok "systemd 服务 ilink-daemon 正在运行"
+  elif [ -f "$STATE_DIR/ilink-heartbeat" ]; then
+    ok "检测到 Hook 心跳文件: $STATE_DIR/ilink-heartbeat"
+  else
+    warn "未检测到活跃的 ilink-daemon 服务或 Hook 心跳"
+  fi
+
+  set +e
+  ILINK_DATA_DIR="$DATA_DIR" ILINK_HOOK_STATE_DIR="$STATE_DIR" ILINK_CLIENT="$ROOT_DIR/ilink.py" \
+    "$PYTHON_BIN" "$ROOT_DIR/ilink.py" health --offline
+  HC=$?
+  set -e
+  if [ $HC -eq 0 ]; then
+    ok "ilink.py health --offline 通过"
+  else
+    warn "ilink.py health --offline 返回 $HC"
+  fi
+
+  if [ "$STATUS_FAIL" -ne 0 ]; then
+    exit 1
+  fi
+  say "INSTALL_STATUS_OK"
+  exit 0
+fi
+
+# 7. 运行上游协议预检
 say "-- 运行 ilink.py preflight"
 set +e
 ILINK_DATA_DIR="$DATA_DIR" ILINK_HOOK_STATE_DIR="$STATE_DIR" ILINK_CLIENT="$ROOT_DIR/ilink.py" \

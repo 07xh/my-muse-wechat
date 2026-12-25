@@ -2034,6 +2034,11 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         return 1
     if script_path is None:
         script_path = os.path.abspath(__file__)
+    target_dir = os.path.dirname(os.path.abspath(script_path))
+    if (os.path.exists(os.path.join(target_dir, ".my-muse-wechat-managed"))
+            and os.environ.get("ILINK_ALLOW_UPSTREAM_UPDATE") != "1"):
+        print("UPDATE_BLOCKED:managed_fork")
+        return 1
     head = tag if tag[:1] in ("v", "V") else "v" + tag
     base = VERSION if VERSION[:1] in ("v", "V") else "v" + VERSION
     compare = _github_get_json(f"{UPDATE_COMPARE_URL}/{base}...{head}")

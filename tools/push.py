@@ -2,17 +2,14 @@
 """push.py — 面向定时提醒与主动通知的轻量封装（复用 ilink.py proactive）。
 
 核心加固：
-1. 修复同日重复内容误去重：幂等键由 (task_id, scheduled_at/分钟桶, owner_id, msg_type, 内容摘要)
-   共同生成；同一次计划任务重试复用同一个 key，同一天不同时间（如 08:00 与 14:00 喝水）
-   自动生成不同 key，绝不静默吞掉提醒。
-2. 强制主人白名单校验：默认只允许发给 owner.json 中的 owner_ids，拒绝向陌生人推送
-   （除非显式传入 --allow-non-owner）。
-3. 明确区分发送状态：将每次推送的 sent / skipped_already_sent / token_expired /
-   failed / fallback_sent 记录写入 $ILINK_DATA_DIR/push_status.jsonl (0600)，
-   默认遇到 SEND_ALREADY_SENT 时输出明确状态，可通过 --fail-on-duplicate 返回非零退出码。
-4. 24h context_token 续期提示 + 重要提醒备用 Webhook 降级通道（--fallback-webhook 或
-   PUSH_FALLBACK_WEBHOOK）。
-5. 正文守卫：拒绝空正文或以 "--" 开头的参数误传。
+1. 防同日重复内容误去重：幂等键由 (task_id, scheduled_at/分钟桶, owner_id, msg_type, 内容摘要)
+   共同生成；同一次计划任务重试复用同一个 key，同一天不同时间自动生成不同 key。
+2. 强制主人白名单校验：默认只允许发给 owner.json 中的 owner_ids。
+3. 严格控制备用 Webhook 触发权限：--no-fallback 或普通优先级提醒 (reminder-normal)
+   绝不会意外继承环境变量 PUSH_FALLBACK_WEBHOOK；且校验 Webhook 返回 JSON 业务码，
+   拒绝把 HTTP 200 但 errcode!=0 / ok=false 的响应误判为成功。
+4. --dry-run 保证对账本与 push_status.jsonl 零写入。
+5. 内置隐私日志清理策略 prune_push_status（按天数与最大行数轮转，保持 0600 权限）。
 """
 from __future__ import annotations
 
@@ -39,6 +36,7 @@ from _common import (  # noqa: E402
     load_json,
     load_owner_config,
     now_shanghai,
+    write_private_text,
 )
 
 DEFAULT_WARN_HOURS = 20.0
@@ -72,7 +70,6 @@ def estimate_token_age_hours(
     owner_id: str,
     now_ts: float | None = None,
 ) -> float | None:
-    """估算 owner_id 缓存的 context_token 已存在的小时数；无法判断时返回 None。"""
     contacts = load_json(data_dir / "contacts.json")
     if not contacts:
         return None
@@ -138,14 +135,6 @@ def build_idempotency_key(
     msg_type: str = "proactive",
     now: dt.datetime | None = None,
 ) -> str:
-    """生成防误去重的确定性幂等键。
-
-    - 若指定 explicit_key，直接使用。
-    - 否则结合 task_id + scheduled_at（未指定时精确到北京时间分钟 YYYYMMDDTHHMM）+
-      recipient + msg_type + 正文摘要 生成。
-    - 同一天 08:00 与 14:00 发送相同内容（如“喝水”）会得到不同 key；
-      同一次任务（同一 task_id + scheduled_at）重试则得到相同 key。
-    """
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
 
@@ -166,11 +155,37 @@ def classify_push_result(returncode: int, stdout: str, stderr: str) -> str:
     if "TOKEN_EXPIRED" in combined or "ret=-2" in combined or "context_token" in combined.lower():
         if returncode != 0:
             return "token_expired"
-    if returncode == 0 and ("PROACTIVE_OK" in combined or "SEND_OK" in combined or not combined.strip()):
-        return "sent"
     if returncode == 0:
         return "sent"
     return "failed"
+
+
+def validate_webhook_response(http_status: int, raw_body: bytes) -> tuple[bool, str]:
+    """校验 HTTP 状态码与常见 Webhook JSON 业务返回码（errcode/code/ok/success/status）。"""
+    if not (200 <= http_status < 300):
+        return False, f"http_{http_status}"
+    text = raw_body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return True, f"http_{http_status}"
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return True, f"http_{http_status}_non_json"
+    if not isinstance(parsed, dict):
+        return True, f"http_{http_status}"
+
+    if "errcode" in parsed and parsed["errcode"] not in (0, "0", None):
+        return False, f"biz_errcode_{parsed['errcode']}"
+    if "code" in parsed and parsed["code"] not in (0, 200, "0", "200", "ok", "OK", None):
+        return False, f"biz_code_{parsed['code']}"
+    if parsed.get("ok") is False:
+        return False, "biz_ok_false"
+    if parsed.get("success") is False:
+        return False, "biz_success_false"
+    st = str(parsed.get("status", "")).lower()
+    if st in ("error", "fail", "failed"):
+        return False, f"biz_status_{st}"
+    return True, f"http_{http_status}_ok"
 
 
 def send_fallback_webhook(
@@ -199,7 +214,8 @@ def send_fallback_webhook(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return (200 <= resp.status < 300), f"http_{resp.status}"
+            raw_body = resp.read()
+            return validate_webhook_response(resp.status, raw_body)
     except (urllib.error.URLError, OSError) as exc:
         return False, str(exc)
 
@@ -234,6 +250,47 @@ def record_push_status(
     )
 
 
+def prune_push_status(
+    data_dir: Path,
+    *,
+    max_days: int = 30,
+    max_lines: int = 2000,
+    now: dt.datetime | None = None,
+) -> int:
+    """清理过旧或超长的 push_status.jsonl 隐私日志，返回删除条数。"""
+    log_path = data_dir / "push_status.jsonl"
+    if not log_path.is_file():
+        return 0
+    current = (now or now_shanghai()).astimezone(TZ_SHANGHAI)
+    cutoff = current - dt.timedelta(days=max_days)
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+            ts_str = obj.get("ts")
+            if isinstance(ts_str, str):
+                parsed = dt.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=TZ_SHANGHAI)
+                if parsed < cutoff:
+                    continue
+        except (json.JSONDecodeError, ValueError):
+            pass
+        kept.append(line)
+
+    if max_lines > 0 and len(kept) > max_lines:
+        kept = kept[-max_lines:]
+
+    removed = len(lines) - len(kept)
+    if removed > 0:
+        content = ("\n".join(kept) + "\n") if kept else ""
+        write_private_text(log_path, content)
+    return removed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Muse 微信主动推送轻量封装（复用 ilink.py）")
     parser.add_argument("stdin_marker", nargs="?", help="传入 '-' 表示从 stdin 读取正文")
@@ -241,8 +298,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-non-owner", action="store_true", help="允许发送给非 owner.json 收件人")
     parser.add_argument("--title", help="消息标题（可选）")
     parser.add_argument("--item", action="append", default=[], help="合并推送的条目，可重复传入")
-    parser.add_argument("--task-id", help="提醒任务 ID（用于区分不同任务并支持同任务安全重试）")
-    parser.add_argument("--scheduled-at", help="本次计划触发时间（如 2026-12-25T08:00+08:00）")
+    parser.add_argument("--task-id", help="提醒任务 ID")
+    parser.add_argument("--scheduled-at", help="本次计划触发时间（ISO 格式）")
     parser.add_argument("--msg-type", default="proactive", help="消息类型（默认 proactive）")
     parser.add_argument("--key", help="显式幂等键（覆盖自动生成规则）")
     parser.add_argument("--data-dir", help="覆盖 ILINK_DATA_DIR")
@@ -255,16 +312,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-renew-hint", action="store_true", help="关闭 24h 续期提示")
     parser.add_argument("--fail-on-duplicate", action="store_true", help="遇到 SEND_ALREADY_SENT 时返回退出码 3")
-    parser.add_argument(
-        "--fallback-webhook",
-        default=os.environ.get("PUSH_FALLBACK_WEBHOOK", ""),
-        help="微信推送失败时触发的备用 Webhook URL（也可用环境变量 PUSH_FALLBACK_WEBHOOK）",
-    )
+    parser.add_argument("--fallback-webhook", default=None, help="显式指定备用 Webhook URL")
+    parser.add_argument("--no-fallback", action="store_true", help="明确禁止触发任何备用 Webhook")
+    parser.add_argument("--prune-log-days", type=int, default=0, help="仅清理超过 N 天的 push_status.jsonl 并退出")
+    parser.add_argument("--prune-log-max", type=int, default=2000, help="清理日志时保留的最大行数")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出结构化结果")
-    parser.add_argument("--dry-run", action="store_true", help="仅打印将发送的命令和正文，不实际发送")
+    parser.add_argument("--dry-run", action="store_true", help="预演模式：零写入，不实际发送")
 
     args = parser.parse_args(argv)
     data_dir = get_data_dir(args.data_dir)
+
+    if args.prune_log_days > 0:
+        removed = prune_push_status(data_dir, max_days=args.prune_log_days, max_lines=args.prune_log_max)
+        print(json.dumps({"pruned_lines": removed}, ensure_ascii=False))
+        return 0
+
     ilink_path = str(get_ilink_client(args.ilink))
 
     stdin_body = ""
@@ -312,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     cmd = [sys.executable, ilink_path, "proactive", owner_id, "-", "--key", idem_key]
 
+    # 预演模式：绝对零写入
     if args.dry_run:
         info = {
             "status": "dry_run",
@@ -328,6 +391,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
+    # 决定是否允许备用 Webhook：--no-fallback 或普通提醒默认绝不继承环境变量
+    effective_webhook = ""
+    if not args.no_fallback:
+        if args.fallback_webhook is not None:
+            effective_webhook = args.fallback_webhook.strip()
+        elif args.msg_type != "reminder-normal":
+            effective_webhook = os.environ.get("PUSH_FALLBACK_WEBHOOK", "").strip()
+
     env = os.environ.copy()
     env["ILINK_DATA_DIR"] = str(data_dir)
     proc = subprocess.run(
@@ -342,9 +413,9 @@ def main(argv: list[str] | None = None) -> int:
     detail = (proc.stdout or proc.stderr or "").strip()
     fallback_result: str | None = None
 
-    if status in ("failed", "token_expired") and args.fallback_webhook:
+    if status in ("failed", "token_expired") and effective_webhook:
         ok, fb_info = send_fallback_webhook(
-            args.fallback_webhook,
+            effective_webhook,
             title=args.title,
             message=message,
             reason=status,
